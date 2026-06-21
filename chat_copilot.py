@@ -65,6 +65,7 @@ DRAFT_RULES = """草稿硬要求：
 - 像他本人：可带"哈哈""嘿嘿""呗""呀""嘛"，可碎、可不完整、可没标点。别写完整论述句、别排比抒情、别分号。
 - 别每条都关心：嘘寒问暖（在干嘛/吃了吗/累不累/多喝水）要极稀疏，绝大多数时候聊有意思的、给情绪价值或自顾自分享你的事。
 - 投入对等：她回得短/冷 → 你也收着，别追问、别加倍关心。
+- 碰到他不熟的话题（她提的书/剧/游戏/专业的事）：别去聊内容本身（会露怯、会编造），聊【她跟这事的关系】——她为啥喜欢、什么时候看的、它对她什么意义，把话头引回她。
 - 严禁：炫耀（资产/收入/自己做的作品）、解释讨好、暴露在学撩妹、土味情话、爹味说教、查户口连环发问、编店名地名。
 - **不许提聊天记录里没出现过的具体往事/场景/梗/人名**（别编"昨晚那个梗""上次那个分享""刚看到只柯基"）；没有真由头，宁可发句不依赖往事的轻话，或干脆别硬找。"""
 
@@ -136,13 +137,51 @@ def fmt(msgs, n=40):
 
 
 def time_context(msgs):
-    """当前时间 + 距她最后一条多久——喂给军师，免得它不知道现在几点、隔了多久。"""
+    """不只报时间，直接替军师下判断：现在啥时段、该接旧消息还是重新开场。
+    它老犯的错就是拿到『16小时前』这种原始数字、自己不会用，于是下午还说『今早』。"""
     now = datetime.datetime.now()
-    s = f"现在 {now:%m-%d %H:%M} 周{'一二三四五六日'[now.weekday()]}"
-    if msgs and msgs[-1].get("ts"):
-        gap = (now.timestamp() - msgs[-1]["ts"]) / 3600
-        s += f"；最后一条是「{msgs[-1]['who']}」发的，在 {gap:.0f} 小时前"
+    h = now.hour
+    slot = ("深夜" if h < 6 else "清晨" if h < 9 else "上午" if h < 12
+            else "中午" if h < 14 else "下午" if h < 18 else "晚上" if h < 23 else "深夜")
+    s = (f"现在 {now:%m-%d %H:%M} 周{'一二三四五六日'[now.weekday()]}，是【{slot}】。"
+         f"\n用词必须配【{slot}】：下午别问『今早…』、深夜/上午别张冠李戴、别乱道早安晚安，由头要合现在这个点。")
+    if not (msgs and msgs[-1].get("ts")):
+        return s
+    last = msgs[-1]
+    when = datetime.datetime.fromtimestamp(last["ts"])
+    gap = (now.timestamp() - last["ts"]) / 3600
+    gap_txt = (f"{gap/24:.0f}天前" if gap >= 36 else
+               f"{gap:.0f}小时前" if gap >= 1 else f"{gap*60:.0f}分钟前")
+    stale = when.date() != now.date() or gap >= 6   # 跨天 or 隔了一觉，都算断了
+    if last["who"] == "她":
+        if stale:
+            s += (f"\n⚠️ 她最后那条是 {when:%m-%d %H:%M}（{gap_txt}）发的，已经隔夜/隔天、那轮聊天断了。"
+                  f"\n→ 别再一本正经去接那条旧消息（那样很迟钝），当作【重新开场】："
+                  f"起一个适合现在【{slot}】的新由头；可以轻轻带一句她以前提过的事，但别追问旧话题的细节。")
+        elif gap >= 0.5:
+            s += f"\n她 {gap_txt}发的，还在这一轮里——接住她这条，别迟钝。"
+        else:
+            s += f"\n她 {gap_txt}刚发，正在实时聊——直接接住她这条。"
+    else:  # 他自己最后发，她还没回
+        if stale:
+            s += (f"\n⚠️ 你上一条 {when:%m-%d %H:%M}（{gap_txt}）发出去后她没回、已经隔夜/隔天。"
+                  f"\n→ 别追问『怎么不回我』『在吗』，换一个适合【{slot}】的轻松新由头重新起话。")
+        else:
+            s += f"\n你 {gap_txt}发的、她还没回——先别追发，除非确有合理新由头。"
     return s
+
+
+def conv_state(msgs):
+    """这轮聊天是『还连着』还是『已经断了』。reply 用它决定接旧消息还是重新开场——
+    跟 time_context 的判断口径一致（跨天 or 隔了≥6h 就算断）。"""
+    if not (msgs and msgs[-1].get("ts")):
+        return ("", 1e9, True)
+    last = msgs[-1]
+    now = datetime.datetime.now()
+    when = datetime.datetime.fromtimestamp(last["ts"])
+    gap = (now.timestamp() - last["ts"]) / 3600
+    stale = when.date() != now.date() or gap >= 6
+    return (last["who"], gap, stale)
 
 
 def voice_samples(msgs, k=20):
@@ -489,10 +528,15 @@ def main():
         demo(env, name, n)
     elif cmd == "reply":
         msgs = pull(env, name)
-        her = next((m["text"] for m in reversed(msgs) if m["who"] == "她"), "")
-        best, why, dbg = best_line(env, fmt(msgs, 30), voice_samples(msgs), her,
+        who, gap, stale = conv_state(msgs)
+        if stale:   # 隔夜/断了：不接旧消息，按当前时段重新开场
+            her, intent = "", "这轮聊天已经隔夜/断了，按上面【现在】的时段重新开个场，别再去接那条旧消息"
+        else:
+            her, intent = next((m["text"] for m in reversed(msgs) if m["who"] == "她"), ""), ""
+        best, why, dbg = best_line(env, fmt(msgs, 30), voice_samples(msgs), her, intent=intent,
                                    profile=load_profile(name), me=load_me(), time_ctx=time_context(msgs))
-        print(f"她：{her}\n→ {best}　（{why}）")
+        tag = "（重新开场，原对话已隔夜）" if stale else f"她：{her}"
+        print(f"{tag}\n→ {best}　（{why}）")
         if not best:
             print("调试：", json.dumps(dbg, ensure_ascii=False)[:500])
     elif cmd == "active":
