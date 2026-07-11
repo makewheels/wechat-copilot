@@ -5,5 +5,6 @@
     "某人": "wxid_yyyyy 或 xxxxx@openim"
   },
   "default_target": "某人",
-  "auto_targets": ["某人"]
+  "auto_targets": ["某人"],
+  "pinned_targets": ["某人"]
 }

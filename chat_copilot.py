@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 
 import core
+import pinned_targets
 
 HERE = Path(__file__).resolve().parent
 
@@ -92,7 +93,7 @@ def hard_ok(text: str):
 
 # ---------- WeFlow chatlab 拉取（正确归属）----------
 def pull(env, talker, retries=6):
-    sid = CONTACTS.get(talker, talker)
+    sid = pinned_targets.resolve(talker, _CFG)
     base = (env.get("WEFLOW_API") or "http://127.0.0.1:5031").rstrip("/")
     tok = env.get("WEFLOW_ACCESS_TOKEN", "")
     all_m = []
@@ -184,6 +185,22 @@ def conv_state(msgs):
     return (last["who"], gap, stale)
 
 
+def reply_plan(msgs):
+    """决定“拉/回复”该接新消息、重新开场，还是先等对方。"""
+    if not msgs:
+        return {"mode": "empty", "her": "", "intent": "", "why": "没有聊天记录"}
+    who, _gap, stale = conv_state(msgs)
+    if stale:
+        return {
+            "mode": "active", "her": "",
+            "intent": "这轮聊天已经隔夜/断了，按上面【现在】的时段重新开个场，别再去接那条旧消息",
+            "why": "原对话已隔夜，不再回复旧消息",
+        }
+    if who == "我":
+        return {"mode": "wait", "her": "", "intent": "", "why": "最新一条是你发的，先等她回复"}
+    return {"mode": "reply", "her": msgs[-1]["text"], "intent": "", "why": ""}
+
+
 def voice_samples(msgs, k=20):
     seen, out = set(), []
     for m in msgs:
@@ -220,6 +237,41 @@ def load_me():
     return ME_FILE.read_text(encoding="utf-8") if ME_FILE.exists() else DIAGNOSIS
 
 
+def append_me(text):
+    """飞书「记我:」→ 直接进你自己的画像 _me.md（盲区/优势/口吻随手补，不用开 Claude Code）。"""
+    old = ME_FILE.read_text(encoding="utf-8") if ME_FILE.exists() else "# 你本人 · 画像（gitignore）\n"
+    if "## 补充（你随手加的）" not in old:
+        old += "\n## 补充（你随手加的）\n"
+    ME_FILE.write_text(old + f"- {text}\n", encoding="utf-8")
+    return ME_FILE
+
+
+def load_feedback(name, k=6):
+    """最近的反馈/纠错/意图——回喂军师让它越用越准（以前记了没人读，闭环是断的）。"""
+    out = []
+    for fn in ("feedback.jsonl", "intents.jsonl"):
+        p = _cdir(name) / fn
+        if not p.exists():
+            continue
+        for ln in p.read_text(encoding="utf-8").splitlines():
+            try:
+                note = (json.loads(ln).get("note") or "").strip()
+            except Exception:
+                note = ""
+            if note:
+                out.append(note)
+    return out[-k:]
+
+
+def feedback_context(name):
+    notes = load_feedback(name)
+    return "\n".join(f"- {x}" for x in notes)
+
+
+def known_targets():
+    return pinned_targets.names(_CFG)
+
+
 def append_line(name, fname, rec):
     with (_cdir(name) / fname).open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": int(time.time()), **rec}, ensure_ascii=False) + "\n")
@@ -248,18 +300,27 @@ def draft_profile(env, name):
     return p
 
 
-def consult(env, name, question):
+def consult(env, name, question, dialog_history=None):
     """讨论模式：他直接问军师 / 想分析。带全部上下文回他。"""
     msgs = pull(env, name)
     sys_p = (PERSONA + "\n\n你现在是他的私人军师，他在飞书里跟你说话。"
              "**他在飞书里说的所有话都是对你说的**，不是发给女生的；"
              "他想发什么、要不要发、什么时候发，都是在问你或讨论。"
-             "口语、简短、直接，敢戳他的急和舔，别打官腔。"
-             "要话术就按草稿硬要求（短、像他、不油）。")
+             "先回答他这次真正问的问题，口语、简短、直接，别打官腔。"
+             "不要把猜测说成事实，不要羞辱、贴舔狗标签或过度解读对方心理。"
+             "要话术就先给能直接发的一句，再用一句解释；按草稿硬要求（短、像他、不油）。")
+    dialog = []
+    for item in (dialog_history or [])[-10:]:
+        role = "我" if item.get("role") == "user" else "军师"
+        text = str(item.get("content") or "").strip()
+        if text:
+            dialog.append(f"{role}: {text}")
     user = (f"## 当前对象：{name}\n## 现在\n{time_context(msgs)}\n\n"
             f"## 她的画像\n{load_profile(name) or '(暂无)'}\n\n"
             f"## 你本人\n{load_me()}\n\n"
+            f"## 你最近明确说过的偏好/反馈\n{feedback_context(name) or '(暂无)'}\n\n"
             f"## 他和她的最近聊天\n{fmt(msgs, 30)}\n\n"
+            f"## 飞书里刚才的对话\n{chr(10).join(dialog) or '(这是第一轮)'}\n\n"
             f"## 他在飞书里跟你说\n{question}")
     return call_ark(env, sys_p, user, temperature=0.7, max_tokens=700)
 
@@ -283,22 +344,7 @@ def route(env, text):
 
 # ---------- 火山方舟 Agent Plan ----------
 def call_ark(env, system, user, temperature=0.8, max_tokens=600):
-    base = (env.get("CHAT_BASE_URL") or env.get("ARK_BASE_URL") or "https://ark.cn-beijing.volces.com/api/plan/v3").rstrip("/")
-    key = env.get("CHAT_API_KEY") or env.get("ARK_API_KEY")
-    if not key:
-        raise RuntimeError("缺 CHAT_API_KEY(放 .env；ARK_API_KEY 也可兼容)")
-    model = env.get("CHAT_MODEL") or env.get("ARK_MODEL") or "ark-code-latest"
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }).encode("utf-8")
-    req = urllib.request.Request(base + "/chat/completions", data=body, headers={
-        "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"]
+    return core.call_chat(env, system, user, temperature=temperature, max_tokens=max_tokens)
 
 
 def _json(text):
@@ -311,7 +357,7 @@ def _json(text):
 
 
 # ---------- ① 生成 ----------
-def gen_drafts(env, transcript, voice, her_last, profile="", me="", intent="", time_ctx=""):
+def gen_drafts(env, transcript, voice, her_last, profile="", me="", intent="", time_ctx="", feedback=""):
     sys_p = PERSONA + "\n\n" + DRAFT_RULES + """
 
 输出 JSON：{"drafts":[{"text":"要发的话","why":"≤15字为什么这么发"}]}，给 2-3 条，宁缺毋滥。
@@ -324,6 +370,8 @@ def gen_drafts(env, transcript, voice, her_last, profile="", me="", intent="", t
         parts.append(f"## 你本人（要像他、扬他的长，但严禁炫耀）\n{me}")
     if profile:
         parts.append(f"## 她的画像（用真事实，别编造场景/由头）\n{profile}")
+    if feedback:
+        parts.append(f"## 他最近明确给过的反馈/偏好（这次必须遵守）\n{feedback}")
     parts.append(f"## 最近聊天\n{transcript}")
     if her_last:
         parts.append(f"## 她刚发来（接这条）\n她：{her_last}")
@@ -353,9 +401,9 @@ def critique(env, transcript, her_last, drafts, profile="", time_ctx=""):
     return _json(raw) or {}
 
 
-def best_line(env, transcript, voice, her_last, profile="", me="", intent="", time_ctx=""):
+def best_line(env, transcript, voice, her_last, profile="", me="", intent="", time_ctx="", feedback=""):
     """生成→硬闸→检测器，返回 (最佳一条, why, 调试信息)。"""
-    drafts = gen_drafts(env, transcript, voice, her_last, profile, me, intent, time_ctx)
+    drafts = gen_drafts(env, transcript, voice, her_last, profile, me, intent, time_ctx, feedback)
     kept, dropped = [], []
     for d in drafts:
         ok, why = hard_ok(d.get("text", ""))
@@ -502,7 +550,8 @@ def demo(env, name, n=4):
         j = i + 1
         actual = []
         while j < len(msgs) and msgs[j]["who"] == "我":
-            actual.append(msgs[j]["text"]); j += 1
+            actual.append(msgs[j]["text"])
+            j += 1
         ctx = fmt(msgs[:i + 1], 30)
         print(f"  回测点 i={i}：她说「{her[:14]}」…生成中")
         best, why, dbg = best_line(env, ctx, voice, her)
@@ -521,21 +570,23 @@ def demo(env, name, n=4):
 def main():
     env = core.load_env()
     if len(sys.argv) < 3:
-        print(__doc__); return
+        print(__doc__)
+        return
     cmd, name = sys.argv[1], sys.argv[2]
     if cmd == "demo":
         n = int(sys.argv[3]) if len(sys.argv) > 3 else 4
         demo(env, name, n)
     elif cmd == "reply":
         msgs = pull(env, name)
-        who, gap, stale = conv_state(msgs)
-        if stale:   # 隔夜/断了：不接旧消息，按当前时段重新开场
-            her, intent = "", "这轮聊天已经隔夜/断了，按上面【现在】的时段重新开个场，别再去接那条旧消息"
-        else:
-            her, intent = next((m["text"] for m in reversed(msgs) if m["who"] == "她"), ""), ""
+        plan = reply_plan(msgs)
+        if plan["mode"] in {"empty", "wait"}:
+            print(plan["why"])
+            return
+        her, intent = plan["her"], plan["intent"]
         best, why, dbg = best_line(env, fmt(msgs, 30), voice_samples(msgs), her, intent=intent,
-                                   profile=load_profile(name), me=load_me(), time_ctx=time_context(msgs))
-        tag = "（重新开场，原对话已隔夜）" if stale else f"她：{her}"
+                                   profile=load_profile(name), me=load_me(), time_ctx=time_context(msgs),
+                                   feedback=feedback_context(name))
+        tag = "（重新开场，原对话已隔夜）" if plan["mode"] == "active" else f"她：{her}"
         print(f"{tag}\n→ {best}　（{why}）")
         if not best:
             print("调试：", json.dumps(dbg, ensure_ascii=False)[:500])
@@ -546,7 +597,8 @@ def main():
         if tm["send"]:
             best, why, _ = best_line(env, fmt(msgs, 30), voice_samples(msgs), "",
                                      profile=load_profile(name), me=load_me(), time_ctx=time_context(msgs),
-                                     intent="我想主动找她，开个场，别用嘘寒问暖，由头只能用真聊过的事")
+                                     intent="我想主动找她，开个场，别用嘘寒问暖，由头只能用真聊过的事",
+                                     feedback=feedback_context(name))
             print(f"开场建议：{best}　（{why}）")
     else:
         print(__doc__)

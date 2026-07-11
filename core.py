@@ -179,30 +179,59 @@ def build_chat_user(name, profile, transcript, question):
     )
 
 
-def call_qwen(env, system, user, temperature=0.75):
+def call_chat(env, system, user, temperature=0.75, max_tokens=None):
+    """调用 OpenAI 兼容聊天接口，并拒绝静默吞掉空回复。
+
+    Agent Plan 默认可能开启隐藏思考，把整个 completion 预算耗完后留下
+    ``finish_reason=length`` + 空 ``content``。陪聊/问答不需要隐藏思考，
+    因此默认显式关闭；只有 CHAT_THINKING=true 时才交给服务端默认处理。
+    """
     key = env.get("CHAT_API_KEY") or env.get("ARK_API_KEY")
     if not key:
         raise RuntimeError("缺 CHAT_API_KEY(放 .env；ARK_API_KEY 也可兼容)")
     base = (env.get("CHAT_BASE_URL") or env.get("ARK_BASE_URL") or CHAT_BASE_URL).rstrip("/")
     model = env.get("CHAT_MODEL") or env.get("ARK_MODEL") or CHAT_MODEL
-    body = json.dumps({
+    payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
-    }).encode("utf-8")
+    }
+    thinking = str(env.get("CHAT_THINKING", "false")).strip().lower()
+    if thinking not in {"1", "true", "yes", "on", "enabled"}:
+        payload["thinking"] = {"type": "disabled"}
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(base + "/chat/completions", data=body, headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     last_err = None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                return json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"]
+                data = json.loads(r.read().decode("utf-8"))
+            choice = (data.get("choices") or [{}])[0]
+            content = ((choice.get("message") or {}).get("content") or "").strip()
+            if not content:
+                usage = data.get("usage") or {}
+                raise RuntimeError(
+                    "模型返回空内容"
+                    f" (finish_reason={choice.get('finish_reason')},"
+                    f" completion_tokens={usage.get('completion_tokens')})"
+                )
+            return content
         except urllib.error.HTTPError as e:
             # 4xx/5xx 是明确的服务端拒绝，重试无意义，直接抛（不再 sys.exit 杀进程）
             raise RuntimeError(f"模型调用失败 HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:400]}")
+        except RuntimeError:
+            raise
         except Exception as e:
             # URLError / 超时等瞬时网络抖动：退避重试
             last_err = e
             if attempt < 2:
                 time.sleep(2 ** attempt)
     raise last_err
+
+
+def call_qwen(env, system, user, temperature=0.75):
+    """兼容旧调用名；实际统一走 call_chat。"""
+    return call_chat(env, system, user, temperature=temperature)
